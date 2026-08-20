@@ -4,7 +4,9 @@ package compress
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -22,26 +24,54 @@ type Config struct {
 	AssetUUIDs     []string
 	Server         string
 	APIKey         string
-	After          time.Time
+	UserKeys       *immich.UserKeys
+	DryRun         bool
+	Force          bool
+	MatchExtension string
+	After          *time.Time
+	CreatedAfter   *time.Time
+	CreatedBefore  *time.Time
+	TakenAfter     *time.Time
+	TakenBefore    *time.Time
 	DiffPercent    int
 	ImageFormat    ImageFormat
 	ImageQuality   int
+	ImageEffort    int
 	VideoContainer VideoContainer
 	VideoFormat    VideoFormat
 	VideoQuality   int
+	VideoParallel  int
 }
 
 func Compressing(ctx context.Context, config Config) error {
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(config.Parallel)
-	client, err := immich.NewClientSimple(gCtx, config.Parallel, config.Server, config.APIKey)
+	client, err := immich.NewClientSimple(gCtx, config.Parallel, config.Server, config.APIKey, config.UserKeys)
 	if err != nil {
 		return err
 	}
 
+	videoSem := make(chan struct{}, config.VideoParallel)
+
+	var compressedIDs map[string]bool
+	if !config.Force {
+		compressedIDs, err = client.CompressedAssetIDsAllUsers()
+		if err != nil {
+			return fmt.Errorf("failed to fetch compressed assets: %w", err)
+		}
+		if len(compressedIDs) > 0 {
+			fmt.Printf("Skipping %d already-compressed assets\n", len(compressedIDs))
+		}
+	}
+
 	var counter int32 = 0
 
-	searchOption := immich.SearchAssetsJSONRequestBody{}
+	searchOption := immich.SearchAssetsJSONRequestBody{
+		CreatedAfter:  config.CreatedAfter,
+		CreatedBefore: config.CreatedBefore,
+		TakenAfter:    config.TakenAfter,
+		TakenBefore:   config.TakenBefore,
+	}
 	if config.AssetType != "ALL" {
 		typeAsset := (immich.AssetTypeEnum)(config.AssetType)
 		searchOption.Type = &typeAsset
@@ -84,14 +114,32 @@ func Compressing(ctx context.Context, config Config) error {
 				}
 			}
 
-			if !asset.Asset.CompressedAfter(config.After) {
+			if config.MatchExtension != "" {
+				ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(asset.Asset.OriginalFileName)), ".")
+				if ext != config.MatchExtension {
+					return nil
+				}
+			}
+
+			if !config.Force && compressedIDs[asset.Asset.Id] {
+				if config.After == nil || asset.Asset.FileModifiedAt.After(*config.After) {
+					return nil
+				}
+			}
+
+			atomic.AddInt32(&counter, 1)
+
+			if config.DryRun {
+				fmt.Printf("[dry-run] %s (%s, %s)\n", asset.Asset.OriginalFileName, asset.Asset.Id, asset.Asset.Type)
 				return nil
 			}
+
 			// Process the asset here
 			fmt.Printf("Processing file: %#v\n", asset.Asset.Id)
-			err = compressFile(gCtx, client, asset.Asset, config.DiffPercent, ImageConfig{
+			err := compressFile(gCtx, client, asset.Asset, config.DiffPercent, config.Force, videoSem, ImageConfig{
 				Format:  config.ImageFormat,
 				Quality: config.ImageQuality,
+				Effort:  config.ImageEffort,
 			}, VideoConfig{
 				Container: config.VideoContainer,
 				Format:    config.VideoFormat,
@@ -100,7 +148,6 @@ func Compressing(ctx context.Context, config Config) error {
 			if err != nil {
 				return err
 			}
-			atomic.AddInt32(&counter, 1)
 
 			return nil
 		})
@@ -114,7 +161,11 @@ func Compressing(ctx context.Context, config Config) error {
 		return err
 	}
 
-	fmt.Printf("Processed files: %d\n", counter)
+	if config.DryRun {
+		fmt.Printf("Found %d assets to compress\n", counter)
+	} else {
+		fmt.Printf("Processed files: %d\n", counter)
+	}
 
 	return nil
 }

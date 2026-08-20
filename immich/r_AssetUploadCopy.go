@@ -38,14 +38,14 @@ func (c *ClientSimple) AssetUploadCopy(asset AssetResponseDto, file *os.File) (*
 	params := &uploadAssetBody{
 		DeviceAssetID:    asset.DeviceAssetId,
 		DeviceID:         asset.DeviceId,
-		Duration:         asset.Duration,
+		Duration:         string(asset.Duration),
 		FileCreatedAt:    asset.FileCreatedAt,
 		FileModifiedAt:   time.Now(),
 		Filename:         origNameWithoutExt + filepath.Ext(file.Name()),
 		IsFavorite:       asset.IsFavorite,
 		Metadata:         metadata,
 		Visibility:       string(asset.Visibility),
-		LivePhotoVideoID: *asset.LivePhotoVideoId,
+		LivePhotoVideoID: derefString(asset.LivePhotoVideoId),
 	}
 
 	// 3. Create the multipart body and content type
@@ -59,14 +59,28 @@ func (c *ClientSimple) AssetUploadCopy(asset AssetResponseDto, file *os.File) (*
 	if err != nil {
 		return nil, fmt.Errorf("upload failed: %w", err)
 	}
+	var uploadedID string
+	switch {
+	case rUp.JSON201 != nil:
+		uploadedID = rUp.JSON201.Id
+	case rUp.StatusCode() == 200:
+		// Immich returns 200 for duplicates with the same response shape
+		var dupResp AssetMediaResponseDto
+		if err := json.Unmarshal(rUp.Body, &dupResp); err != nil {
+			return nil, fmt.Errorf("upload returned duplicate but failed to parse response: %w", err)
+		}
+		uploadedID = dupResp.Id
+	default:
+		return nil, fmt.Errorf("upload failed: status %d, body: %s", rUp.StatusCode(), string(rUp.Body))
+	}
 
-	uuidNew, err := uuid.Parse(rUp.JSON201.Id)
+	uuidNew, err := uuid.Parse(uploadedID)
 	if err != nil {
 		return nil, err
 	}
 	t := true
 	// copy asset with API
-	_, err = c.client.CopyAssetWithResponse(c.ctx, CopyAssetJSONRequestBody{
+	rCopy, err := c.client.CopyAssetWithResponse(c.ctx, CopyAssetJSONRequestBody{
 		Albums:      &t,
 		Favorite:    &t,
 		SharedLinks: &t,
@@ -76,7 +90,10 @@ func (c *ClientSimple) AssetUploadCopy(asset AssetResponseDto, file *os.File) (*
 		TargetId:    uuidNew,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("upload failed: %w", err)
+		return nil, fmt.Errorf("failed to copy asset metadata: %w", err)
+	}
+	if rCopy.HTTPResponse.StatusCode >= 400 {
+		return nil, fmt.Errorf("failed to copy asset metadata: status %d, body: %s", rCopy.HTTPResponse.StatusCode, string(rCopy.Body))
 	}
 	// Copy tags from old asset to new one
 	if asset.Tags != nil && len(*asset.Tags) > 0 {
@@ -89,12 +106,15 @@ func (c *ClientSimple) AssetUploadCopy(asset AssetResponseDto, file *os.File) (*
 			tagIds = append(tagIds, tagUUID)
 		}
 
-		_, err = c.client.BulkTagAssetsWithResponse(c.ctx, TagBulkAssetsDto{
+		rTag, err := c.client.BulkTagAssetsWithResponse(c.ctx, TagBulkAssetsDto{
 			AssetIds: []openapi_types.UUID{uuidNew},
 			TagIds:   tagIds,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to copy tags: %w", err)
+		}
+		if rTag.HTTPResponse.StatusCode >= 400 {
+			return nil, fmt.Errorf("failed to copy tags: status %d, body: %s", rTag.HTTPResponse.StatusCode, string(rTag.Body))
 		}
 	}
 
@@ -143,7 +163,9 @@ func assetUploadMultipartBody(params *uploadAssetBody, assetFile *os.File) (io.R
 	_ = writer.WriteField("deviceId", params.DeviceID)
 	_ = writer.WriteField("duration", params.Duration)
 	_ = writer.WriteField("filename", params.Filename)
-	_ = writer.WriteField("livePhotoVideoId", params.LivePhotoVideoID)
+	if params.LivePhotoVideoID != "" {
+		_ = writer.WriteField("livePhotoVideoId", params.LivePhotoVideoID)
+	}
 	_ = writer.WriteField("visibility", params.Visibility)
 
 	// Boolean field
@@ -154,8 +176,11 @@ func assetUploadMultipartBody(params *uploadAssetBody, assetFile *os.File) (io.R
 	_ = writer.WriteField("fileModifiedAt", params.FileModifiedAt.Format(time.RFC3339))
 
 	// --- 3. Add the 'metadata' (JSON array) ---
-	// Marshal the metadata struct to a JSON string
-	metaJSON, err := json.Marshal(params.Metadata)
+	meta := params.Metadata
+	if meta == nil {
+		meta = []AssetMetadataUpsertItemDto{}
+	}
+	metaJSON, err := json.Marshal(meta)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to marshal metadata: %w", err)
 	}

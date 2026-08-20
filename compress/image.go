@@ -16,6 +16,7 @@ import (
 type ImageConfig struct {
 	Format  ImageFormat
 	Quality int
+	Effort  int
 }
 
 type ImageFormat string
@@ -70,21 +71,21 @@ func (c *ImageConfig) compress(ctx context.Context, client *immich.ClientSimple,
 		options := vips.DefaultJxlsaveBufferOptions()
 		options.Q = c.Quality
 		options.Keep = vips.KeepAll
-		options.Effort = 9
+		options.Effort = c.Effort
 		imageBytes, exportErr = image.JxlsaveBuffer(options)
 
 	case WEBP:
 		options := vips.DefaultWebpsaveBufferOptions()
 		options.Q = c.Quality
 		options.Keep = vips.KeepAll
-		options.Effort = 9
+		options.Effort = c.Effort
 		imageBytes, exportErr = image.WebpsaveBuffer(options)
 
 	case HEIF:
 		options := vips.DefaultHeifsaveBufferOptions()
 		options.Q = c.Quality
 		options.Keep = vips.KeepAll
-		options.Effort = 9
+		options.Effort = c.Effort
 		imageBytes, exportErr = image.HeifsaveBuffer(options)
 
 	default:
@@ -97,17 +98,24 @@ func (c *ImageConfig) compress(ctx context.Context, client *immich.ClientSimple,
 	}
 
 	// Create temporary output file
-	fileOut, err := os.Create(filepath.Join(os.TempDir(), fmt.Sprintf("%s-compressed.%s", uuid.String(), c.Format)))
+	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("%s-compressed.%s", uuid.String(), c.Format))
+	fileOut, err := os.Create(outPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp output file: %w", err)
 	}
-	defer fileOut.Close()
 
 	_, err = fileOut.Write(imageBytes)
 	if err != nil {
+		fileOut.Close()
+		os.Remove(outPath)
 		return nil, fmt.Errorf("failed to save image to temp file: %w", err)
 	}
-	fileOut.Close() // Close to ensure all data is written
+
+	if err := fileOut.Sync(); err != nil {
+		fileOut.Close()
+		os.Remove(outPath)
+		return nil, fmt.Errorf("failed to flush image to temp file: %w", err)
+	}
 
 	return fileOut, nil
 }
